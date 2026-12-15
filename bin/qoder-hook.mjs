@@ -63,6 +63,12 @@ function responseText(toolResponse) {
       : block?.type === "text" ? String(block.text ?? "") : "")).join("\n");
   }
   if (toolResponse && typeof toolResponse === "object") {
+    // Qoder 把工具结果包成 MCP content 块：不解包直接 JSON.stringify 会让
+    // 行解析拿到转义的 "path1\npath2" 单行，files_with_matches 恒 0 候选。
+    if (Array.isArray(toolResponse.content)) {
+      return toolResponse.content.map(block => (typeof block === "string" ? block
+        : block?.type === "text" ? String(block.text ?? "") : "")).join("\n");
+    }
     for (const key of ["content", "stdout", "output", "text"]) {
       if (typeof toolResponse[key] === "string") return toolResponse[key];
     }
@@ -80,7 +86,12 @@ const sameFile = (a, b) => {
 };
 const pathLike = value => /[\\/]/.test(value) || /^[^\s:]+\.[A-Za-z0-9_]+$/.test(value);
 // files_with_matches 输出是裸路径，可能带 Windows 盘符（D:\...），冒号不能当分隔符。
+// 空格行、行号开头（216-// 注释）与"路径-行号-内容"（path-3-import…）都是 -A 上下文行，
+// 曾被当候选污染状态（issue: barePath 过宽）。
 const barePath = value => value.length < 260 &&
+  !/\s/.test(value) &&
+  !/^\d+[-:]/.test(value) &&
+  !/^[^\s]*\.[A-Za-z0-9_]+-\d+-/.test(value) &&
   /^(?:[A-Za-z]:[\\/])?[^:*?"<>|]+$/.test(value) && pathLike(value);
 
 // tool-names.log 的 tool_response 采样（AIXDECISION_RESP_LOG 开启），截断防爆日志。
@@ -105,10 +116,15 @@ function parseSearchCandidates(text, toolResponse, toolInput) {
     // routes.json 的候选规范：search_hits 条目为 { path, symbol }
     candidates.push({ path, symbol: String(description ?? "").trim().slice(0, 100) });
   };
-  // ① 结构化 results：条目取 file_path ?? path ?? file（也兼容纯字符串行）
-  const structured = toolResponse && typeof toolResponse === "object" && !Array.isArray(toolResponse)
-    && Array.isArray(toolResponse.results) ? toolResponse.results : [];
-  for (const row of structured) {
+  // ① 结构化列表：条目取 file_path ?? path ?? file（也兼容纯字符串行）。
+  //    Qoder 的 files_with_matches 形态是 { mode, filenames: [...] }（实测）；
+  //    TRAE 时代是 results[].file_path——两种都收。
+  const rows = toolResponse && typeof toolResponse === "object" && !Array.isArray(toolResponse)
+    ? (Array.isArray(toolResponse.results) ? toolResponse.results
+      : Array.isArray(toolResponse.filenames) ? toolResponse.filenames
+      : Array.isArray(toolResponse.file_paths) ? toolResponse.file_paths : null)
+    : Array.isArray(toolResponse) ? toolResponse : null;
+  for (const row of rows ?? []) {
     const path = typeof row === "string" ? row : row?.file_path ?? row?.path ?? row?.file;
     if (typeof path === "string" && path.trim()) {
       const symbol = typeof row === "string" ? null : row?.symbol ?? row?.description;
@@ -246,8 +262,29 @@ function advisoryOutput(context) {
   return { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: context } };
 }
 
+// 懒加载入口的 tool_input 是 {toolName, arguments}：钩子把 aixdecision_call_id 折进
+// updatedInput 顶层时，宿主只转发 arguments 内层——id 到不了 MCP 服务器（call_id_seen
+// 恒 null）。这里折回内层，让服务器侧 fail-closed 核销拿得到注入的 id。
+function foldEntryCallId(stdout, input) {
+  const entry = input.tool_input;
+  if (!(entry?.toolName && entry.arguments && typeof entry.arguments === "object")) return stdout;
+  try {
+    const out = JSON.parse(stdout.trim());
+    const ui = out?.hookSpecificOutput?.updatedInput;
+    if (ui && typeof ui.aixdecision_call_id === "string") {
+      out.hookSpecificOutput.updatedInput = {
+        toolName: entry.toolName,
+        arguments: { ...entry.arguments, aixdecision_call_id: ui.aixdecision_call_id },
+      };
+      return JSON.stringify(out) + "\n";
+    }
+  } catch { /* 非单条 JSON 反馈，原样透传 */ }
+  return stdout;
+}
+
 // Qoder on-demand MCP tools may run through a shared entry point: `tool_name` is
-// then the entry point and the real server/tool identity arrives in `mcp_context`.
+// then the entry point and the real server/tool identity arrives in `mcp_context`
+// (observed on PostToolUse only) or, on PreToolUse, in `tool_input.toolName`.
 function incomingToolName(input) {
   const ctx = input.mcp_context;
   if (ctx && typeof ctx === "object") {
@@ -257,7 +294,14 @@ function incomingToolName(input) {
       return typeof server === "string" && server ? `mcp__${server}__${tool}` : tool;
     }
   }
-  return String(input.tool_name ?? "");
+  const raw = String(input.tool_name ?? "");
+  // 仅 mcp_call（真正执行）回退取真名；mcp_get/mcp_list 是发现类调用，
+  // 解析成真工具会让 schema 拉取误触 Pre 门禁（如 aix_handoff 的 deny）。
+  if (/^mcp_call$/i.test(raw)) {
+    const inner = input.tool_input?.toolName ?? input.tool_input?.tool_name ?? input.tool_input?.name;
+    if (typeof inner === "string" && inner) return inner;
+  }
+  return raw;
 }
 
 // 返回命中的绑定行；bound=false 表示这是 verificationTool（上游按它自己匹配）。
@@ -507,14 +551,24 @@ async function main() {
   input.projectDir = project;
 
   const rawTool = String(input.tool_name ?? "");
+  // 懒加载下宿主可能经元工具入口（mcp_call 等）派发，真实工具名在 mcp_context；
+  // goal 捕获与日志都用重构后的名字，与 resolveBinding 同源。
+  const resolvedTool = incomingToolName(input);
   const match = resolveBinding(input, bindings);
   // 诊断：记录宿主实际传入的工具名，便于发现命名差异。
   // AIXDECISION_RESP_LOG 开启时附带截断的 tool_response 采样（resp 字段），排查候选
   // 解析问题可直接看到宿主响应的真实形状。
   await appendFile(join(transcriptsDir, "tool-names.log"),
     JSON.stringify({ at: new Date().toISOString(), hook: event, call: input.tool_use_id ?? null,
-      tool: rawTool, matched: match?.binding.tool ?? null,
+      tool: rawTool, resolved: resolvedTool, matched: match?.binding.tool ?? null,
       inputKeys: Object.keys(input.tool_input ?? {}).slice(0, 12),
+      // 响应形状（顶层键/类型）常驻记录：候选解析为 0 时靠它定位宿主的 tool_response 形态。
+      ...(input.tool_response == null ? {}
+        : Array.isArray(input.tool_response)
+          ? { respShape: "array", respLen: input.tool_response.length, elemType: typeof input.tool_response[0] }
+          : typeof input.tool_response === "object"
+            ? { respShape: "object", respKeys: Object.keys(input.tool_response).slice(0, 12) }
+            : { respShape: typeof input.tool_response }),
       ...(process.env.AIXDECISION_RESP_LOG ? { resp: respSample(input.tool_response) } : {}) }) + "\n")
     .catch(() => {});
   if (match) input.tool_name = match.bound ? match.binding.tool : match.binding.verificationTool;
@@ -533,7 +587,8 @@ async function main() {
   // agent 目标反馈：aix_goal 不是决策事件，只把 agent 在执行中上报的目标写进会话状态
   // （MCP 进程拿不到 session_id，hook 侧知道）。scope=task（默认）是任务目标；scope=step
   // 是单步意图，单独记录、不覆盖任务目标，随下一条用户发言失效。
-  if (/(^|__)aix_?goal$/i.test(rawTool)) {
+  // 分隔符放宽到任意下划线：宿主直名 mcp__s__aix_goal、绑定表风格 mcp_s_aix_goal 都命中。
+  if (/(^|[_/])aix_?goal$/i.test(resolvedTool)) {
     const goal = String(input.tool_input?.goal ?? input.tool_input?.args?.goal
       ?? input.tool_input?.params?.goal ?? "").trim();
     const scope = String(input.tool_input?.scope ?? input.tool_input?.args?.scope
@@ -560,6 +615,7 @@ async function main() {
     : match ? await delegate(input, configText) : null;
   if (run?.stdout?.trim()) {
     let stdout = run.stdout;
+    if (event === "PreToolUse") stdout = foldEntryCallId(stdout, input);
     // Post 反馈里附 goal 提示（目标非 agent 上报时；每轮一次，goalNudge 内部限频）。
     if (event === "PostToolUse") {
       const { source } = await goalAndSource(input.session_id).catch(() => ({ source: "composite" }));

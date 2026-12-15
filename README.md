@@ -59,12 +59,15 @@
 
 其它可选环境变量：`AIXDECISION_TIMEOUT_MS`（决策超时，默认 20000 毫秒）、`AIXDECISION_RESP_LOG`（设为 `1` 时每次派发在 `tool-names.log` 附带 `tool_response` 采样）。
 
+> 为什么钩子用 PATH 上的 `node` 而 MCP 用 `${QODER_NODE_RUNTIME}`：实测 Qoder 的 hooks 命令**不展开**该占位符——重载后钩子以字面量 `${QODER_NODE_RUNTIME}` 作为命令执行并报错（见 App 日志 `Hook execution completed` 的 `hookName`/`outcome`），而 `.mcp.json` 正常展开。这是宿主差异，不是配置错误。
+
 ## 排障
 
 - **钩子不触发**：Settings → Hooks 查看本插件条目是否加载；确认 **Extensions → Installed** 里插件已启用。项目未接线（无 `bindings.json`）时静默是设计如此。
 - **MCP 工具缺失**：Extensions → Connectors 检查 `aix-evidence` 是否已连接；未加载时重载插件。
 - **决策没跑/没有建议**：读 `bin\transcripts\tool-names.log` 末尾——`matched` 为空说明没命中绑定，`inputKeys` 可核对入参形状；单文件检索（候选 <2）不触发是设计如此。
 - **决策服务连不上/超时**：核对 `AIXDECISION_URL` 或 `config.json` 的地址（去掉 `/v1/decisions` 后 `GET .../health` 应返回 `{"status":"ok"}`）；局域网主机检查服务监听地址与防火墙。
+- **`state.json` 有 `candidates`/`reads` 却始终没有 `firstLine`/`lastLine`**：`UserPromptSubmit` 钩子没起来——进程起不来时连 `tool-names.log` 都不会写。先跑 `node --version` 确认 PATH 上的 Node 可用（钩子命令依赖它；nvm 等版本管理器未激活版本时常见），修复后下一条发言即自愈。
 - **回执写不进项目**：确认项目路径可写；回执目录是 `<项目>\.claude\aixdecision\receipts\`。
 - **Node 相关错误**：钩子依赖 `PATH` 上的 Node.js 20+；`node --version` 确认。
 
