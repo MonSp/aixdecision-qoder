@@ -49,13 +49,22 @@
 
 ## 配置
 
-`bin/config.json` 存 `url`（`/v1/decisions` 端点）与 `apiKey`，由 `aixdecision-setup` 接线时写入（UTF-8 无 BOM）。环境变量优先：`AIXDECISION_URL`、`AIXDECISION_API_KEY`、`AIXDECISION_TIMEOUT_MS`（决策超时，默认 20000 毫秒）、`AIXDECISION_RESP_LOG`（设为 `1` 时每次派发在 `tool-names.log` 附带 `tool_response` 采样）。
+决策端点（`POST /v1/decisions` 的地址）按优先级取自：
+
+1. **环境变量**（跨版本推荐）：`AIXDECISION_URL`，服务开 `--require-api-key` 时另设 `AIXDECISION_API_KEY`——设为**用户级**环境变量后**重启 Qoder**，钩子进程只继承启动时的环境。
+2. **`<插件根>\bin\config.json`**：`{"url": "...", "apiKey": "..."}`，UTF-8 无 BOM，由 `aixdecision-setup` 接线时写入（手工创建亦可）。插件根这样定位：**Settings → Hooks** 里钩子命令 `node` 之后的脚本路径所在目录，或 **Extensions → Installed → aiXdecision → ⋯** 打开插件文件夹；路径形如 `~\.qoder-cn\plugins\cache\local\aixdecision-qoder\<版本>\`（国际版 `~\.qoder\`）。
+3. 两者都没有时默认 `http://127.0.0.1:8090/v1/decisions`，只对本机服务有效。
+
+**局域网服务**：服务端须监听 `0.0.0.0`（只绑 `127.0.0.1` 局域网访问不到）并放行端口；先 `curl http://<主机>:8090/health` 确认返回 `{"status":"ok"}`，再把该地址配进去并跑接线。**插件升级会换版本目录**，留在旧缓存里的 `config.json` 随之失效——长期配置请用环境变量。
+
+其它可选环境变量：`AIXDECISION_TIMEOUT_MS`（决策超时，默认 20000 毫秒）、`AIXDECISION_RESP_LOG`（设为 `1` 时每次派发在 `tool-names.log` 附带 `tool_response` 采样）。
 
 ## 排障
 
 - **钩子不触发**：Settings → Hooks 查看本插件条目是否加载；确认 **Extensions → Installed** 里插件已启用。项目未接线（无 `bindings.json`）时静默是设计如此。
 - **MCP 工具缺失**：Extensions → Connectors 检查 `aix-evidence` 是否已连接；未加载时重载插件。
 - **决策没跑/没有建议**：读 `bin\transcripts\tool-names.log` 末尾——`matched` 为空说明没命中绑定，`inputKeys` 可核对入参形状；单文件检索（候选 <2）不触发是设计如此。
+- **决策服务连不上/超时**：核对 `AIXDECISION_URL` 或 `config.json` 的地址（去掉 `/v1/decisions` 后 `GET .../health` 应返回 `{"status":"ok"}`）；局域网主机检查服务监听地址与防火墙。
 - **回执写不进项目**：确认项目路径可写；回执目录是 `<项目>\.claude\aixdecision\receipts\`。
 - **Node 相关错误**：钩子依赖 `PATH` 上的 Node.js 20+；`node --version` 确认。
 
