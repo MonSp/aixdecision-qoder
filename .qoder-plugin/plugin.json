@@ -1,0 +1,8 @@
+{
+  "name": "aixdecision-qoder",
+  "displayName": "aiXdecision",
+  "version": "0.1.0",
+  "description": "把 aiXdecision 决策模型接进 Qoder：代码导航读门禁、输出保留、交付硬门禁等钩子，以及 aix-evidence MCP 证据工具。",
+  "author": { "name": "aiXdecision" },
+  "keywords": ["qoder-plugin", "aiXdecision", "hooks", "mcp", "decision"]
+}

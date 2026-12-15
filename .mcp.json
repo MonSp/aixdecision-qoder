@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aix-evidence": {
+      "command": "${QODER_NODE_RUNTIME}",
+      "args": ["${QODER_PLUGIN_ROOT}/bin/mcp/aix-evidence-server.mjs"]
+    }
+  }
+}
